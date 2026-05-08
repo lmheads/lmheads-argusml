@@ -93,7 +93,7 @@ async def run_audit(input: AuditInput) -> AuditOutput:
     )
 
     return AuditOutput(
-        target=str(input.target),
+        target=str(input.target_url),
         started_at=started_at,
         completed_at=completed_at,
         summary=_summarize(findings),
@@ -111,7 +111,7 @@ def _build_command(input: AuditInput) -> list[str]:
     """
     cmd: list[str] = [
         SCANNER_BIN,
-        "-target", str(input.target),
+        "-target", str(input.target_url),
         "-jsonl",            # JSONL findings to stdout
         "-silent",           # no progress noise
         "-no-color",
