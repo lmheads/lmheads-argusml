@@ -12,7 +12,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "LmHeads", email = "info@lmheads.ai" }]
 
 dependencies = [
-    "lmheads>=0.1.0",
+    "lmheads>=0.2.0",
     "pydantic>=2.5",
     "httpx>=0.28,<1",
 ]
