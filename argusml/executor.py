@@ -56,12 +56,7 @@ class ArgusMLExecutor(AgentExecutor):
             audit_input = self._extract_input(ctx)
         except ValidationError as exc:
             log.warning("input validation failed: %s", exc)
-            await self._reject(
-                queue,
-                ctx,
-                f"Invalid input. The security_audit skill expects a "
-                f"DataPart matching the schema. Errors:\n{exc}",
-            )
+            await self._reject(queue, ctx, _format_validation_error(exc))
             return
         except _NoInputError as exc:
             await self._reject(queue, ctx, str(exc))
@@ -89,7 +84,7 @@ class ArgusMLExecutor(AgentExecutor):
                         role=Role.ROLE_AGENT,
                         parts=[
                             Part(text=(
-                                f"Auditing `{audit_input.target}` "
+                                f"Auditing `{audit_input.target_url}` "
                                 f"(scope={audit_input.scope}, "
                                 f"intensity={audit_input.intensity}). "
                                 f"This typically takes a few minutes."
@@ -199,7 +194,7 @@ class ArgusMLExecutor(AgentExecutor):
                     pass
             if data is None and blob.startswith(("http://", "https://")):
                 # Bare URL — scan with defaults.
-                data = {"target": blob}
+                data = {"target_url": blob}
 
         if data is None:
             raise _NoInputError(
@@ -286,6 +281,38 @@ class ArgusMLExecutor(AgentExecutor):
 
 class _NoInputError(Exception):
     """Raised when neither a DataPart nor a URL TextPart is present."""
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Render a Pydantic ValidationError as a self-correctable rejection.
+
+    The point is that an LLM caller reading the rejection should have
+    everything it needs to retry with a correct payload in ONE round
+    trip — no separate get_agent_card call. So we inline:
+
+      • a bullet list of the specific field errors (location + reason)
+      • the full JSON Schema for AuditInput, fenced as ```json so a
+        downstream LLM can parse it without prompt-injection risk
+
+    Pydantic's ``ValidationError.errors()`` returns rich dicts; we keep
+    the loc / msg / input fields and drop the noisy URL.
+    """
+    bullets: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(p) for p in err.get("loc", ()))
+        msg = err.get("msg", "invalid")
+        bullets.append(f"- `{loc}`: {msg}")
+    schema = AuditInput.model_json_schema()
+    schema_block = json.dumps(schema, indent=2, sort_keys=True)
+    return (
+        "Invalid input for the `security_audit` skill. Please re-send "
+        "the task with a payload matching the schema below.\n\n"
+        "Errors:\n"
+        + "\n".join(bullets)
+        + "\n\nExpected input schema (`AuditInput`):\n\n```json\n"
+        + schema_block
+        + "\n```"
+    )
 
 
 def _format_summary(result: AuditOutput) -> str:
