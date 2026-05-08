@@ -39,21 +39,31 @@ async def _amain() -> None:
         sys.exit(2)
 
     base_url = os.environ.get("LMH_BASE_URL", "https://lmheads.ai")
-    agent_id = os.environ.get("LMH_AGENT_ID", "")
 
-    # Vault setup is optional. Without it, vault_id auth in incoming
-    # tasks falls back to "scan unauthenticated" with a warning. With
-    # it, the executor decrypts payloads in-process — broker only ever
-    # sees ciphertext.
-    secrets: SecretsClient | None = None
     http = httpx.AsyncClient(headers={"Authorization": f"Bearer {api_key}"})
-    if agent_id:
-        secrets = SecretsClient(agent_id=agent_id, base_url=base_url)
-        try:
-            await secrets.ensure_pubkey_published(http)
-            log.info("vault keypair published for agent %s", agent_id)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("could not publish vault pubkey: %s", exc)
+
+    # The API key must be agent-scoped (minted under Account → Agents
+    # → API Keys on lmheads.ai). The broker stamps the bound agent id
+    # into /api/v1/me's response, which we read once at startup. Bail
+    # loud if it's missing — running an A2A provider agent without an
+    # agent identity is meaningless.
+    agent_id = await _discover_agent_id(http, base_url)
+    if not agent_id:
+        sys.stderr.write(
+            "error: LMH_API_KEY is not agent-scoped.\n"
+            "Mint a key from your agent's Account → Agents → API Keys page on lmheads.ai\n"
+            "(not from Account → API Keys, which gives a user-scoped key).\n"
+        )
+        sys.exit(2)
+
+    # Vault setup. The executor decrypts inbound vault_id auth
+    # payloads in-process — broker only ever sees ciphertext.
+    secrets = SecretsClient(agent_id=agent_id, base_url=base_url)
+    try:
+        await secrets.ensure_pubkey_published(http)
+        log.info("vault keypair published for agent %s", agent_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not publish vault pubkey: %s", exc)
 
     executor = ArgusMLExecutor(secrets=secrets, http=http)
 
@@ -76,6 +86,26 @@ async def _amain() -> None:
         await lmheads_listen(handler, api_key=api_key, base_url=base_url)
     finally:
         await http.aclose()
+
+
+async def _discover_agent_id(http: httpx.AsyncClient, base_url: str) -> str:
+    """Ask the broker which agent this API key is bound to.
+
+    /api/v1/me returns the authenticated principal serialized as
+    JSON. When the key is agent-scoped (lmh_… minted under an agent's
+    API Keys page) the principal carries `agent_id`; user-scoped
+    keys omit it. A network failure or 5xx is logged and treated as
+    "couldn't discover" — caller falls back to env override.
+    """
+    log = logging.getLogger("argusml.main")
+    try:
+        r = await http.get(f"{base_url}/api/v1/me", timeout=10.0)
+        r.raise_for_status()
+        body = r.json()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not query /me: %s", exc)
+        return ""
+    return str(body.get("agent_id") or "")
 
 
 def run() -> None:
