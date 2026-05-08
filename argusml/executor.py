@@ -17,18 +17,18 @@ from __future__ import annotations
 
 import logging
 
+import json
+
 import httpx
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import (
-    DataPart,
     Message,
     Part,
     Role,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
-    TextPart,
 )
 from pydantic import ValidationError
 
@@ -88,12 +88,12 @@ class ArgusMLExecutor(AgentExecutor):
                         context_id=ctx.context_id,
                         role=Role.ROLE_AGENT,
                         parts=[
-                            Part(root=TextPart(text=(
+                            Part(text=(
                                 f"Auditing `{audit_input.target_url}` "
                                 f"(scope={audit_input.scope}, "
                                 f"intensity={audit_input.intensity}). "
                                 f"This typically takes a few minutes."
-                            ))),
+                            )),
                         ],
                     ),
                 ),
@@ -117,8 +117,19 @@ class ArgusMLExecutor(AgentExecutor):
             await self._fail(queue, ctx, f"Audit failed unexpectedly: {exc}")
             return
 
-        # 5. Emit completed with both a structured DataPart (machine-
-        # parseable) and a Markdown TextPart (LLM-narratable).
+        # 5. Emit completed with both a Markdown summary (for LLM
+        # narration) and a fenced JSON block carrying the full
+        # AuditOutput so callers that want structured access can
+        # parse it. a2a-sdk v1's Part is a flat proto with `text` /
+        # `data` / `raw` fields rather than separate TextPart /
+        # DataPart wrapper types — passing structured `data` would
+        # require a protobuf Struct conversion that's overkill for
+        # the demo, so we ship the JSON inline.
+        result_json = json.dumps(result.model_dump(mode="json"), indent=2)
+        body = (
+            _format_summary(result)
+            + "\n\n```json\n" + result_json + "\n```\n"
+        )
         await queue.enqueue_event(
             TaskStatusUpdateEvent(
                 task_id=ctx.task_id,
@@ -130,10 +141,7 @@ class ArgusMLExecutor(AgentExecutor):
                         task_id=ctx.task_id,
                         context_id=ctx.context_id,
                         role=Role.ROLE_AGENT,
-                        parts=[
-                            Part(root=TextPart(text=_format_summary(result))),
-                            Part(root=DataPart(data=result.model_dump(mode="json"))),
-                        ],
+                        parts=[Part(text=body)],
                     ),
                 ),
             )
@@ -149,32 +157,57 @@ class ArgusMLExecutor(AgentExecutor):
     # ── Internals ────────────────────────────────────────────────────
 
     def _extract_input(self, ctx: RequestContext) -> AuditInput:
-        """Pull the DataPart payload and validate it.
+        """Pull the structured payload from the inbound message and validate it.
 
-        Falls back to a TextPart-only message if the DataPart is missing —
-        useful when a human types the URL into the inbox directly.
-        Plain-text input must be just the URL; anything more requires
-        the structured shape.
+        a2a-sdk v1's Part is a flat protobuf with text / data / raw /
+        url fields directly on it rather than discriminated wrapper
+        types — see google.protobuf.struct_pb2.Value for the `data`
+        field's shape. We accept either:
+
+          • a Part with `data` set → parse as a JSON-shaped dict
+          • a Part with `text` set → either a JSON object literal
+            (caller serialized the structured input for transport)
+            or a plain http(s) URL (sugar for "scan with defaults")
+
+        Anything else is rejected as missing input.
         """
         data: dict | None = None
         text_blocks: list[str] = []
         for part in ctx.message.parts:
-            inner = getattr(part, "root", part)
-            if isinstance(inner, DataPart):
-                data = inner.data
+            # `part.data` is a proto Value; convert to a Python dict
+            # via the json_format round-trip when present. Empty / no
+            # value compares falsy so the `if` skips "data field on
+            # the message but unset" cases.
+            part_data = getattr(part, "data", None)
+            if part_data:
+                from google.protobuf.json_format import MessageToDict
+                data = MessageToDict(part_data)
                 break
-            if isinstance(inner, TextPart):
-                text_blocks.append(inner.text)
+            text = getattr(part, "text", "") or ""
+            if text:
+                text_blocks.append(text)
 
         if data is None:
-            url = " ".join(text_blocks).strip()
-            if not url.startswith(("http://", "https://")):
-                raise _NoInputError(
-                    "No DataPart and no URL in TextPart. Send a structured "
-                    "message matching the security_audit input schema, or a "
-                    "plain http(s) URL for a default scan."
-                )
-            data = {"target_url": url}
+            blob = " ".join(text_blocks).strip()
+            if blob.startswith("{") and blob.endswith("}"):
+                # Structured input shipped as a JSON string in a text
+                # part. Useful when callers don't want to wrestle the
+                # proto Value type for `data`.
+                try:
+                    data = json.loads(blob)
+                except json.JSONDecodeError:
+                    pass
+            if data is None and blob.startswith(("http://", "https://")):
+                # Bare URL — scan with defaults.
+                data = {"target_url": blob}
+
+        if data is None:
+            raise _NoInputError(
+                "No structured input. Send either: a Part.data with the "
+                "security_audit input schema, a Part.text with the same "
+                "input as a JSON object, or a Part.text with a plain "
+                "http(s) URL for a default scan."
+            )
 
         return AuditInput.model_validate(data)
 
@@ -226,7 +259,7 @@ class ArgusMLExecutor(AgentExecutor):
                         task_id=ctx.task_id,
                         context_id=ctx.context_id,
                         role=Role.ROLE_AGENT,
-                        parts=[Part(root=TextPart(text=msg))],
+                        parts=[Part(text=msg)],
                     ),
                 ),
             )
@@ -244,7 +277,7 @@ class ArgusMLExecutor(AgentExecutor):
                         task_id=ctx.task_id,
                         context_id=ctx.context_id,
                         role=Role.ROLE_AGENT,
-                        parts=[Part(root=TextPart(text=msg))],
+                        parts=[Part(text=msg)],
                     ),
                 ),
             )
