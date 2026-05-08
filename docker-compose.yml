@@ -4,14 +4,10 @@ version: "3.9"
 # Override LMH_BASE_URL for staging or a self-hosted broker.
 #
 # Required env (set in `.env` or pass via `docker compose --env-file`):
-#   LMH_API_KEY    — agent-scoped key from the agent's Account → API Keys
-#                    page on lmheads.ai. The broker derives the agent id
-#                    from this key, so no separate id env var is needed.
-#
-# Optional env:
-#   LMH_AGENT_ID   — only needed when LMH_API_KEY is a USER-scoped key
-#                    (one that isn't pinned to a single agent). With an
-#                    agent-scoped key this is redundant and ignored.
+#   LMH_API_KEY    — AGENT-scoped key. Mint from your agent's
+#                    Account → Agents → API Keys page on lmheads.ai
+#                    (not the top-level Account → API Keys, which is
+#                    user-scoped and the agent will refuse to start).
 
 services:
   argusml:

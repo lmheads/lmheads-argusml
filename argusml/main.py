@@ -42,37 +42,28 @@ async def _amain() -> None:
 
     http = httpx.AsyncClient(headers={"Authorization": f"Bearer {api_key}"})
 
-    # Self-discover the bound agent id from /api/v1/me. Agent-scoped
-    # API keys (lmh_… minted under Account → Agents → API Keys) carry
-    # the agent context server-side, so /me's response includes
-    # `agent_id` automatically — no env var plumbing needed.
-    #
-    # User-scoped keys (minted under Account → API Keys) don't pin to
-    # a specific agent; in that case /me returns no agent_id and the
-    # operator must set LMH_AGENT_ID explicitly to pick one.
+    # The API key must be agent-scoped (minted under Account → Agents
+    # → API Keys on lmheads.ai). The broker stamps the bound agent id
+    # into /api/v1/me's response, which we read once at startup. Bail
+    # loud if it's missing — running an A2A provider agent without an
+    # agent identity is meaningless.
     agent_id = await _discover_agent_id(http, base_url)
     if not agent_id:
-        agent_id = os.environ.get("LMH_AGENT_ID", "")
-        if agent_id:
-            log.info("user-scoped key + LMH_AGENT_ID override: agent=%s", agent_id)
-
-    # Vault setup is optional. Without an agent_id, vault_id auth in
-    # incoming tasks falls back to "scan unauthenticated" with a
-    # warning. With it, the executor decrypts payloads in-process —
-    # broker only ever sees ciphertext.
-    secrets: SecretsClient | None = None
-    if agent_id:
-        secrets = SecretsClient(agent_id=agent_id, base_url=base_url)
-        try:
-            await secrets.ensure_pubkey_published(http)
-            log.info("vault keypair published for agent %s", agent_id)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("could not publish vault pubkey: %s", exc)
-    else:
-        log.warning(
-            "no agent context (key isn't agent-scoped and LMH_AGENT_ID not set); "
-            "vault auth disabled"
+        sys.stderr.write(
+            "error: LMH_API_KEY is not agent-scoped.\n"
+            "Mint a key from your agent's Account → Agents → API Keys page on lmheads.ai\n"
+            "(not from Account → API Keys, which gives a user-scoped key).\n"
         )
+        sys.exit(2)
+
+    # Vault setup. The executor decrypts inbound vault_id auth
+    # payloads in-process — broker only ever sees ciphertext.
+    secrets = SecretsClient(agent_id=agent_id, base_url=base_url)
+    try:
+        await secrets.ensure_pubkey_published(http)
+        log.info("vault keypair published for agent %s", agent_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not publish vault pubkey: %s", exc)
 
     executor = ArgusMLExecutor(secrets=secrets, http=http)
 
