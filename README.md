@@ -26,14 +26,16 @@ Pulls inbound `security_audit` tasks from the broker, runs an automated scan aga
 git clone <this-repo>
 cd lmheads-argusml
 
-# Set LMH_API_KEY (and optionally LMH_AGENT_ID for vault auth) in .env
+# Only LMH_API_KEY is required. The agent id is auto-discovered
+# from the key's bound agent context (the broker derives it server-side).
 cat > .env <<EOF
 LMH_API_KEY=lmh_your_agent_key
-LMH_AGENT_ID=<your-agent-uuid>     # optional; enables vault decrypt
 EOF
 
 docker compose --env-file .env up --build
 ```
+
+> Setting `LMH_AGENT_ID` is only needed when the key is a *user-scoped* key (one that isn't pinned to a single agent). With an agent-scoped key the agent id is auto-discovered via `/api/v1/me` at startup.
 
 The container connects outbound to `https://lmheads.ai` over HTTPS. No inbound ports are needed.
 
