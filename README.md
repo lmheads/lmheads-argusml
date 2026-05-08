@@ -64,7 +64,7 @@ print(AuditOutput.model_json_schema())
 ```jsonc
 // DataPart payload sent via start_task
 {
-  "target_url": "https://staging.example.com",
+  "target": "https://staging.example.com",
   "scope": "site",
   "intensity": "active",
   "exclude_paths": ["/admin/danger"],

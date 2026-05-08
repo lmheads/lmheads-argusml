@@ -12,7 +12,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, HttpUrl
 
 
 class AuditAuth(BaseModel):
@@ -47,10 +47,14 @@ class AuditAuth(BaseModel):
 class AuditInput(BaseModel):
     """Input shape accepted by the security_audit skill."""
 
-    model_config = ConfigDict(extra="forbid")
+    # populate_by_name lets callers use the canonical field name; the
+    # alias path covers callers that say "target_url" (an older
+    # variant; LLM callers in the wild seem to default to "target").
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    target_url: HttpUrl = Field(
+    target: HttpUrl = Field(
         ...,
+        validation_alias=AliasChoices("target", "target_url"),
         description=(
             "Base URL of the application to audit. Must be reachable from "
             "the agent's network — use a public URL or a tunnel "
@@ -60,8 +64,8 @@ class AuditInput(BaseModel):
     scope: Literal["page", "site", "api"] = Field(
         default="site",
         description=(
-            "Crawl depth. 'page' tests only the target_url. 'site' follows "
-            "in-scope links. 'api' treats target_url as an API root and walks "
+            "Crawl depth. 'page' tests only the target URL. 'site' follows "
+            "in-scope links. 'api' treats the target as an API root and walks "
             "documented endpoints (OpenAPI / Swagger auto-detected when present)."
         ),
     )

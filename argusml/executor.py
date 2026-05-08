@@ -89,7 +89,7 @@ class ArgusMLExecutor(AgentExecutor):
                         role=Role.ROLE_AGENT,
                         parts=[
                             Part(text=(
-                                f"Auditing `{audit_input.target_url}` "
+                                f"Auditing `{audit_input.target}` "
                                 f"(scope={audit_input.scope}, "
                                 f"intensity={audit_input.intensity}). "
                                 f"This typically takes a few minutes."
@@ -199,7 +199,7 @@ class ArgusMLExecutor(AgentExecutor):
                     pass
             if data is None and blob.startswith(("http://", "https://")):
                 # Bare URL — scan with defaults.
-                data = {"target_url": blob}
+                data = {"target": blob}
 
         if data is None:
             raise _NoInputError(
