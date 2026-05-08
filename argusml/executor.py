@@ -1,0 +1,296 @@
+"""ArgusML AgentExecutor.
+
+One skill: ``security_audit``. The flow per inbound task:
+
+  1. Pull the structured input from the message's DataPart.
+  2. Validate it against the AuditInput Pydantic model.
+  3. Resolve any vault-id auth credentials in-process (ciphertext
+     never leaves the broker, plaintext stays on this machine).
+  4. Emit a "working" status update so the caller's UI shows progress.
+  5. Run the audit (subprocess to the bundled scanner).
+  6. Emit "completed" with the AuditOutput as a DataPart, plus a
+     short Markdown summary as a TextPart so an LLM caller can
+     narrate without parsing the structured payload.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import httpx
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
+from a2a.types import (
+    DataPart,
+    Message,
+    Part,
+    Role,
+    TaskState,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+    TextPart,
+)
+from pydantic import ValidationError
+
+from lmheads import SecretsClient
+
+from .audit import ScannerNotFoundError, run_audit
+from .models import AuditInput, AuditOutput
+
+log = logging.getLogger("argusml.executor")
+
+
+class ArgusMLExecutor(AgentExecutor):
+    """Executes one security_audit task at a time, end-to-end."""
+
+    def __init__(self, *, secrets: SecretsClient | None, http: httpx.AsyncClient) -> None:
+        # secrets is optional — when None the executor still works for
+        # unauthenticated scans + inline credentials. Vault-id auth
+        # silently falls back to "no auth" with a warning.
+        self._secrets = secrets
+        self._http = http
+
+    async def execute(self, ctx: RequestContext, queue: EventQueue) -> None:
+        # 1. Parse + validate input.
+        try:
+            audit_input = self._extract_input(ctx)
+        except ValidationError as exc:
+            log.warning("input validation failed: %s", exc)
+            await self._reject(
+                queue,
+                ctx,
+                f"Invalid input. The security_audit skill expects a "
+                f"DataPart matching the schema. Errors:\n{exc}",
+            )
+            return
+        except _NoInputError as exc:
+            await self._reject(queue, ctx, str(exc))
+            return
+
+        # 2. Resolve vault-id auth, if any. We do this AFTER the working
+        # state below would have been emitted ideally, but resolution
+        # is fast (single REST call) and a failure here means we never
+        # had usable credentials, so failing before "working" is honest.
+        if audit_input.auth and audit_input.auth.vault_id:
+            await self._resolve_vault_auth(audit_input)
+
+        # 3. Tell the caller we're scanning. Matches the SDK's standard
+        # streaming progression: working → completed (or rejected/failed).
+        await queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=Message(
+                        message_id=ctx.message.message_id + "-working",
+                        task_id=ctx.task_id,
+                        context_id=ctx.context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=[
+                            Part(root=TextPart(text=(
+                                f"Auditing `{audit_input.target_url}` "
+                                f"(scope={audit_input.scope}, "
+                                f"intensity={audit_input.intensity}). "
+                                f"This typically takes a few minutes."
+                            ))),
+                        ],
+                    ),
+                ),
+            )
+        )
+
+        # 4. Run the audit.
+        try:
+            result = await run_audit(audit_input)
+        except ScannerNotFoundError as exc:
+            log.error("scanner missing: %s", exc)
+            await self._fail(
+                queue,
+                ctx,
+                "Scanner binary unavailable on the audit host. This is a "
+                "deployment issue — please contact the agent operator.",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 — last-line defense
+            log.exception("audit failed")
+            await self._fail(queue, ctx, f"Audit failed unexpectedly: {exc}")
+            return
+
+        # 5. Emit completed with both a structured DataPart (machine-
+        # parseable) and a Markdown TextPart (LLM-narratable).
+        await queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_COMPLETED,
+                    message=Message(
+                        message_id=ctx.message.message_id + "-done",
+                        task_id=ctx.task_id,
+                        context_id=ctx.context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=[
+                            Part(root=TextPart(text=_format_summary(result))),
+                            Part(root=DataPart(data=result.model_dump(mode="json"))),
+                        ],
+                    ),
+                ),
+            )
+        )
+
+    async def cancel(self, ctx: RequestContext, queue: EventQueue) -> None:
+        # The scanner runs as a child process inside run_audit; the
+        # asyncio.wait_for timeout there is the actual cancellation
+        # mechanism. For a manual cancel we'd hold a Process handle
+        # in self and kill it here — left as a TODO for the demo.
+        return
+
+    # ── Internals ────────────────────────────────────────────────────
+
+    def _extract_input(self, ctx: RequestContext) -> AuditInput:
+        """Pull the DataPart payload and validate it.
+
+        Falls back to a TextPart-only message if the DataPart is missing —
+        useful when a human types the URL into the inbox directly.
+        Plain-text input must be just the URL; anything more requires
+        the structured shape.
+        """
+        data: dict | None = None
+        text_blocks: list[str] = []
+        for part in ctx.message.parts:
+            inner = getattr(part, "root", part)
+            if isinstance(inner, DataPart):
+                data = inner.data
+                break
+            if isinstance(inner, TextPart):
+                text_blocks.append(inner.text)
+
+        if data is None:
+            url = " ".join(text_blocks).strip()
+            if not url.startswith(("http://", "https://")):
+                raise _NoInputError(
+                    "No DataPart and no URL in TextPart. Send a structured "
+                    "message matching the security_audit input schema, or a "
+                    "plain http(s) URL for a default scan."
+                )
+            data = {"target_url": url}
+
+        return AuditInput.model_validate(data)
+
+    async def _resolve_vault_auth(self, audit_input: AuditInput) -> None:
+        """Fetch credentials from the lmheads vault if auth.vault_id is set.
+
+        Expects the vault payload to be a JSON object with a `bearer`
+        and/or `cookie` field — same shape as the inline auth fields.
+        Failures degrade to "scan unauthenticated" with a warning;
+        a hard fail here would block scans that work fine without auth.
+        """
+        if not (audit_input.auth and audit_input.auth.vault_id):
+            return
+        if self._secrets is None:
+            log.warning(
+                "vault_id supplied but no SecretsClient available; "
+                "scanning unauthenticated"
+            )
+            return
+        try:
+            payload = await self._secrets.read_vault(
+                audit_input.auth.vault_id, self._http
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("vault read failed: %s — scanning unauthenticated", exc)
+            return
+        # The vault payload is bytes — decode + parse as JSON.
+        import json
+        try:
+            creds = json.loads(payload.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            log.warning("vault payload is not JSON; scanning unauthenticated")
+            return
+        if isinstance(creds, dict):
+            if (b := creds.get("bearer")) and not audit_input.auth.bearer:
+                audit_input.auth.bearer = str(b)
+            if (c := creds.get("cookie")) and not audit_input.auth.cookie:
+                audit_input.auth.cookie = str(c)
+
+    async def _reject(self, queue: EventQueue, ctx: RequestContext, msg: str) -> None:
+        await queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_REJECTED,
+                    message=Message(
+                        message_id=ctx.message.message_id + "-rejected",
+                        task_id=ctx.task_id,
+                        context_id=ctx.context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=[Part(root=TextPart(text=msg))],
+                    ),
+                ),
+            )
+        )
+
+    async def _fail(self, queue: EventQueue, ctx: RequestContext, msg: str) -> None:
+        await queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_FAILED,
+                    message=Message(
+                        message_id=ctx.message.message_id + "-failed",
+                        task_id=ctx.task_id,
+                        context_id=ctx.context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=[Part(root=TextPart(text=msg))],
+                    ),
+                ),
+            )
+        )
+
+
+class _NoInputError(Exception):
+    """Raised when neither a DataPart nor a URL TextPart is present."""
+
+
+def _format_summary(result: AuditOutput) -> str:
+    """Render a short Markdown summary the LLM caller can narrate.
+
+    Stays under ~30 lines so a chat-style consumer doesn't get a wall
+    of text. The full structured findings live in the DataPart for any
+    caller that wants to filter, group, or render them in a custom UI.
+    """
+    s = result.summary.by_severity
+    total = s.critical + s.high + s.medium + s.low + s.info
+
+    lines: list[str] = [
+        f"**Audit complete** — `{result.target}`",
+        "",
+        f"Found **{total}** finding{'s' if total != 1 else ''} "
+        f"({s.critical} critical, {s.high} high, {s.medium} medium, "
+        f"{s.low} low, {s.info} info).",
+    ]
+
+    # Top 5 by severity for the human-readable preview. Full list is
+    # in the DataPart.
+    severity_rank = {
+        "critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4,
+    }
+    top = sorted(
+        result.findings,
+        key=lambda f: (severity_rank.get(f.severity.value, 5), f.title),
+    )[:5]
+    if top:
+        lines.append("")
+        lines.append("Top findings:")
+        for f in top:
+            loc = f" — `{f.url}`" if f.url else ""
+            lines.append(f"- **[{f.severity.value}]** {f.title}{loc}")
+
+    if total > len(top):
+        lines.append("")
+        lines.append(f"_Full list of {total} findings in the structured response (DataPart)._")
+
+    return "\n".join(lines)

@@ -1,0 +1,22 @@
+# Don't copy local development clutter into the image.
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+build
+dist
+tests
+.env
+.env.*
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+.DS_Store
+README.md
+docker-compose.yml
