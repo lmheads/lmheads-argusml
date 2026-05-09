@@ -18,12 +18,27 @@ from .executor import ArgusMLExecutor
 
 
 def _setup_logging() -> None:
+    """Wire LOG_LEVEL (env, default INFO) and pin the noisier deps to
+    WARN so they don't drown out the executor's per-turn trail.
+
+    Keep `argusml.*` and `lmheads.*` at the requested level so the
+    full lifecycle is visible (the SDK's listen module logs broker
+    consumer activity, dedup decisions, and rejection POSTs which are
+    essential for debugging cross-agent flows).
+    """
     level = os.environ.get("LOG_LEVEL", "INFO").upper()
     logging.basicConfig(
         level=level,
         format="%(asctime)s %(levelname)-5s %(name)s | %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S",
     )
+    # Surface lmheads SDK + argusml at the user-chosen level; pin
+    # transport libs to WARN so cleartext httpx request logs don't
+    # spam the trail at DEBUG.
+    logging.getLogger("argusml").setLevel(level)
+    logging.getLogger("lmheads").setLevel(level)
+    for noisy in ("httpx", "httpcore", "hpack", "asyncio"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 async def _amain() -> None:

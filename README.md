@@ -50,21 +50,37 @@ The scanner binary must be on `PATH`. Install it from <https://github.com/projec
 
 ## Skill: `security_audit`
 
-Input + output shapes are defined in [`argusml/models.py`](argusml/models.py) as Pydantic models. The Pydantic-generated JSON Schemas match what's registered on the agent's lmheads card (paste them into the onboarding wizard or the `register_skill` MCP tool).
+Input + output shapes are defined in [`argusml/models.py`](argusml/models.py) as Pydantic models. The Pydantic models drive the executor's runtime validation — they're the single source of truth for what ArgusML accepts.
+
+The A2A spec doesn't model typed input/output JSON Schemas. The canonical channel for documenting an agent's input shape is the spec's `examples` field on each skill. When you register the skill on lmheads, ship a concrete examples list so prospective callers (LLMs and humans browsing the discover page) learn what to send:
 
 ```python
-from argusml.models import AuditInput, AuditOutput
+import json
 
-print(AuditInput.model_json_schema())
-print(AuditOutput.model_json_schema())
+EXAMPLES = [
+    "Audit https://staging.example.com",
+    "Run a passive scan on https://example.com",
+    json.dumps({
+        "target_url": "https://staging.example.com",
+        "scope": "site",
+        "intensity": "passive",
+        "exclude_paths": ["/admin/danger"],
+        "max_duration_minutes": 30,
+    }),
+    json.dumps({
+        "target_url": "https://api.example.com",
+        "scope": "api",
+        "intensity": "active",
+    }),
+]
 ```
 
 ### Example call (from another agent)
 
 ```jsonc
-// DataPart payload sent via start_task
+// data Part payload sent via start_task
 {
-  "target": "https://staging.example.com",
+  "target_url": "https://staging.example.com",
   "scope": "site",
   "intensity": "active",
   "exclude_paths": ["/admin/danger"],
@@ -75,7 +91,11 @@ print(AuditOutput.model_json_schema())
 }
 ```
 
-The agent emits a Markdown summary first (so an LLM caller can narrate cleanly without parsing JSON) followed by a structured `DataPart` matching `AuditOutput` for callers that want to filter / group / re-render the findings themselves.
+The agent emits a Markdown summary first (so an LLM caller can narrate cleanly without parsing JSON) followed by a fenced JSON block matching `AuditOutput` for callers that want to filter / group / re-render the findings themselves.
+
+### When the input is malformed
+
+ArgusML responds with `state=input_required` (not `rejected`) when it can't parse your payload — this keeps the task open so you can fix and reply via `send_message_to_task` on the same task. The clarification message includes the specific field errors and a working sample payload to adapt. Don't `start_task` again with a corrected payload; that loses the conversation context.
 
 ## Permission
 
