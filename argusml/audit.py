@@ -47,6 +47,12 @@ async def run_audit(input: AuditInput) -> AuditOutput:
     Always returns an AuditOutput, even when the scanner exits early
     or finds nothing — empty findings + zero counts is a valid scan
     result that callers know how to render.
+
+    Logs cover the full subprocess lifecycle: command, pid, runtime,
+    exit status (with a kill flag when we hit the wall-clock cap),
+    output sizes, and parse yield. INFO is enough to follow what
+    happened; DEBUG dumps the scanner's first 2k of stderr (template-
+    loading noise) when something goes wrong.
     """
     if shutil.which(SCANNER_BIN) is None:
         raise ScannerNotFoundError(
@@ -57,39 +63,62 @@ async def run_audit(input: AuditInput) -> AuditOutput:
     started_monotonic = time.monotonic()
 
     cmd = _build_command(input)
-    log.info("starting audit: %s", " ".join(cmd))
+    log.info(
+        "scanner starting target=%s scope=%s intensity=%s "
+        "deadline=%ds argv_len=%d",
+        input.target_url, input.scope, input.intensity,
+        input.max_duration_minutes * 60, len(cmd),
+    )
+    log.debug("scanner argv: %s", " ".join(cmd))
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    log.info("scanner pid=%s spawned", proc.pid)
 
     # Hard wall-clock cap. The scanner's own -timeout is per-template;
     # we wrap the whole process in asyncio.wait_for so a runaway crawl
     # can't blow past max_duration_minutes by exhausting templates.
     deadline_seconds = input.max_duration_minutes * 60
+    killed = False
     try:
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=deadline_seconds
         )
     except asyncio.TimeoutError:
-        log.warning("scanner exceeded %ds; killing", deadline_seconds)
+        killed = True
+        log.warning(
+            "scanner pid=%s exceeded %ds; killing",
+            proc.pid, deadline_seconds,
+        )
         proc.kill()
         stdout, stderr = await proc.communicate()
 
+    duration = time.monotonic() - started_monotonic
+    log.info(
+        "scanner pid=%s exit=%s killed=%s duration=%.1fs "
+        "stdout=%dB stderr=%dB",
+        proc.pid, proc.returncode, killed, duration,
+        len(stdout) if stdout else 0,
+        len(stderr) if stderr else 0,
+    )
     if stderr:
         # Scanner stderr is verbose noise about template loading; only
         # surface at debug. Real failures usually exit non-zero AND log.
-        log.debug("scanner stderr: %s", stderr.decode("utf-8", errors="replace")[:2000])
+        log.debug(
+            "scanner pid=%s stderr (first 2k):\n%s",
+            proc.pid,
+            stderr.decode("utf-8", errors="replace")[:2000],
+        )
 
     findings = _parse_jsonl(stdout)
 
     completed_at = datetime.now(timezone.utc)
     log.info(
-        "audit complete: %d findings in %.1fs",
-        len(findings),
-        time.monotonic() - started_monotonic,
+        "audit done target=%s findings=%d duration=%.1fs",
+        input.target_url, len(findings), duration,
     )
 
     return AuditOutput(
@@ -167,18 +196,33 @@ def _build_command(input: AuditInput) -> list[str]:
 
 def _parse_jsonl(stdout: bytes) -> list[Finding]:
     findings: list[Finding] = []
+    seen = 0
+    parse_errors = 0
+    mapper_drops = 0
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
+        seen += 1
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            parse_errors += 1
             log.debug("non-JSON scanner output ignored: %s", line[:200])
             continue
         finding = map_nuclei_event(event)
-        if finding is not None:
-            findings.append(finding)
+        if finding is None:
+            mapper_drops += 1
+            continue
+        findings.append(finding)
+    if seen and (parse_errors or mapper_drops):
+        # Counts only logged when something was dropped — a clean
+        # scan stays quiet at INFO. Useful when the caller asks
+        # "why did the scan return zero findings?"
+        log.info(
+            "parsed %d/%d scanner events (parse_errors=%d mapper_drops=%d)",
+            len(findings), seen, parse_errors, mapper_drops,
+        )
     return findings
 
 
