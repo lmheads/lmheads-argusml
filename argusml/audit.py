@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 from .findings import map_nuclei_event
@@ -33,6 +34,14 @@ log = logging.getLogger("argusml.audit")
 SCANNER_BIN = os.environ.get("ARGUSML_SCANNER_BIN", "nuclei")
 
 
+# Shape of one nuclei `-stats-json` line. All values arrive as strings
+# (nuclei stringifies even numeric counters); consumers convert as
+# needed. Keys observed: duration, errors, hosts, matched, percent,
+# requests, rps, startedAt, templates, total.
+ScannerStats = dict[str, str]
+ProgressCallback = Callable[[ScannerStats], Awaitable[None]]
+
+
 class ScannerNotFoundError(RuntimeError):
     """Raised when the scanner binary isn't on PATH.
 
@@ -41,7 +50,11 @@ class ScannerNotFoundError(RuntimeError):
     """
 
 
-async def run_audit(input: AuditInput) -> AuditOutput:
+async def run_audit(
+    input: AuditInput,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> AuditOutput:
     """Run the audit and return the structured result.
 
     Always returns an AuditOutput, even when the scanner exits early
@@ -53,6 +66,12 @@ async def run_audit(input: AuditInput) -> AuditOutput:
     output sizes, and parse yield. INFO is enough to follow what
     happened; DEBUG dumps the scanner's first 2k of stderr (template-
     loading noise) when something goes wrong.
+
+    `on_progress` (when supplied) is invoked once per nuclei
+    `-stats-json` line — roughly every 5s — with the parsed stats
+    dict. The final stats line is also used to populate
+    `summary.requests_sent` so callers can tell "0 findings out of N
+    tests" apart from "scanner did nothing".
     """
     if shutil.which(SCANNER_BIN) is None:
         raise ScannerNotFoundError(
@@ -78,15 +97,49 @@ async def run_audit(input: AuditInput) -> AuditOutput:
     )
     log.info("scanner pid=%s spawned", proc.pid)
 
+    # Read both pipes line-by-line so we can dispatch -stats-json lines
+    # to on_progress as they arrive (proc.communicate() would block
+    # until the scanner exits, defeating the point of progress).
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    last_stats: ScannerStats | None = None
+
+    async def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                return
+            stdout_chunks.append(line)
+
+    async def _drain_stderr() -> None:
+        nonlocal last_stats
+        assert proc.stderr is not None
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                return
+            stderr_chunks.append(line)
+            stats = _parse_stats_line(line)
+            if stats is None:
+                continue
+            last_stats = stats
+            if on_progress is not None:
+                try:
+                    await on_progress(stats)
+                except Exception:  # noqa: BLE001 — callback errors must not abort the scan
+                    log.exception("on_progress callback raised; ignoring")
+
+    stdout_task = asyncio.create_task(_drain_stdout())
+    stderr_task = asyncio.create_task(_drain_stderr())
+
     # Hard wall-clock cap. The scanner's own -timeout is per-template;
-    # we wrap the whole process in asyncio.wait_for so a runaway crawl
-    # can't blow past max_duration_minutes by exhausting templates.
+    # we wrap proc.wait() in asyncio.wait_for so a runaway crawl can't
+    # blow past max_duration_minutes by exhausting templates.
     deadline_seconds = input.max_duration_minutes * 60
     killed = False
     try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=deadline_seconds
-        )
+        await asyncio.wait_for(proc.wait(), timeout=deadline_seconds)
     except asyncio.TimeoutError:
         killed = True
         log.warning(
@@ -94,15 +147,20 @@ async def run_audit(input: AuditInput) -> AuditOutput:
             proc.pid, deadline_seconds,
         )
         proc.kill()
-        stdout, stderr = await proc.communicate()
+        await proc.wait()
+
+    # Drain the readers — they exit on EOF after the process dies.
+    await asyncio.gather(stdout_task, stderr_task)
+
+    stdout = b"".join(stdout_chunks)
+    stderr = b"".join(stderr_chunks)
 
     duration = time.monotonic() - started_monotonic
     log.info(
         "scanner pid=%s exit=%s killed=%s duration=%.1fs "
         "stdout=%dB stderr=%dB",
         proc.pid, proc.returncode, killed, duration,
-        len(stdout) if stdout else 0,
-        len(stderr) if stderr else 0,
+        len(stdout), len(stderr),
     )
     if stderr:
         # Scanner stderr is verbose noise about template loading; only
@@ -114,20 +172,54 @@ async def run_audit(input: AuditInput) -> AuditOutput:
         )
 
     findings = _parse_jsonl(stdout)
+    summary = _summarize(findings)
+    if last_stats is not None:
+        # `requests` is the count of HTTP/network probes nuclei
+        # actually issued — the right answer to "how many tests were
+        # done?". `templates` would over-count (each template can
+        # expand to many requests) and `total` is the planned target,
+        # not what was issued before timeout.
+        try:
+            summary.requests_sent = int(last_stats.get("requests", 0))
+        except (TypeError, ValueError):
+            pass
 
     completed_at = datetime.now(timezone.utc)
     log.info(
-        "audit done target=%s findings=%d duration=%.1fs",
-        input.target_url, len(findings), duration,
+        "audit done target=%s findings=%d requests=%d duration=%.1fs",
+        input.target_url, len(findings), summary.requests_sent, duration,
     )
 
     return AuditOutput(
         target=str(input.target_url),
         started_at=started_at,
         completed_at=completed_at,
-        summary=_summarize(findings),
+        summary=summary,
         findings=findings,
     )
+
+
+def _parse_stats_line(line: bytes) -> ScannerStats | None:
+    """Detect and parse one nuclei -stats-json line.
+
+    nuclei emits a JSON object on stderr every -stats-interval seconds
+    (default 5s) when -stats-json is set. We discriminate stats lines
+    from other stderr noise by requiring the JSON to carry both
+    `templates` and `requests` keys — both are present on every stats
+    tick and aren't shared by anything else nuclei writes to stderr.
+    """
+    s = line.decode("utf-8", errors="replace").strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if "templates" not in obj or "requests" not in obj:
+        return None
+    return obj
 
 
 def _build_command(input: AuditInput) -> list[str]:
@@ -145,6 +237,7 @@ def _build_command(input: AuditInput) -> list[str]:
         "-silent",           # no progress noise
         "-no-color",
         "-disable-update-check",
+        "-stats-json",       # one JSON stats line on stderr every 5s
     ]
 
     # Intensity → severity bands. The scanner ships templates tagged

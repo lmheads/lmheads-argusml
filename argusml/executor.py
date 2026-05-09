@@ -40,7 +40,7 @@ from pydantic import ValidationError
 
 from lmheads import SecretsClient
 
-from .audit import ScannerNotFoundError, run_audit
+from .audit import ScannerNotFoundError, ScannerStats, run_audit
 from .models import AuditInput, AuditOutput
 
 log = logging.getLogger("argusml.executor")
@@ -243,10 +243,40 @@ class ArgusMLExecutor(AgentExecutor):
             f"This typically takes a few minutes.",
         )
 
-        # 4. Run the audit.
+        # 4. Run the audit. Progress arrives on stderr roughly every
+        # 5s (nuclei's -stats-json default); throttle to 10% jumps so
+        # a long scan doesn't post hundreds of working updates, and
+        # always emit the 100% tick so the caller sees the scan fully
+        # exhaust its work before the completed event lands.
+        last_pct = -1
+
+        async def _progress(stats: ScannerStats) -> None:
+            nonlocal last_pct
+            try:
+                pct = int(stats.get("percent", "0"))
+            except (TypeError, ValueError):
+                pct = 0
+            if pct < 100 and pct - last_pct < 10:
+                return
+            last_pct = pct
+            matched = stats.get("matched", "0")
+            requests = stats.get("requests", "0")
+            total = stats.get("total", "?")
+            rps = stats.get("rps", "0")
+            elapsed = stats.get("duration", "")
+            text = (
+                f"Scanning `{audit_input.target_url}` — {pct}% "
+                f"({requests}/{total} requests, {matched} findings, "
+                f"{rps} req/s, elapsed {elapsed})."
+            )
+            await self._post_status(
+                queue, ctx, TaskState.TASK_STATE_WORKING,
+                f"-progress-{pct}", text, reason=f"{pct}%/{matched}f",
+            )
+
         scan_started = time.monotonic()
         try:
-            result = await run_audit(audit_input)
+            result = await run_audit(audit_input, on_progress=_progress)
         except ScannerNotFoundError as exc:
             log.error("task=%s scanner missing: %s", task, exc)
             await self._fail(
