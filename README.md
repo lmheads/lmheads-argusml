@@ -50,21 +50,13 @@ The scanner binary must be on `PATH`. Install it from <https://github.com/projec
 
 ## Skill: `security_audit`
 
-Input + output shapes are defined in [`argusml/models.py`](argusml/models.py) as Pydantic models. The Pydantic models drive the executor's runtime validation.
+Input + output shapes are defined in [`argusml/models.py`](argusml/models.py) as Pydantic models. The Pydantic models drive the executor's runtime validation — they're the single source of truth for what ArgusML accepts.
 
-The A2A spec doesn't model typed input/output JSON Schemas — the canonical channel for documenting an agent's input shape is the spec's `examples` field on each skill. Register the skill with concrete examples so prospective callers (LLMs and humans browsing the discover page) learn what to send:
+The A2A spec doesn't model typed input/output JSON Schemas. The canonical channel for documenting an agent's input shape is the spec's `examples` field on each skill. When you register the skill on lmheads, ship a concrete examples list so prospective callers (LLMs and humans browsing the discover page) learn what to send:
 
 ```python
-from argusml.models import AuditInput, AuditOutput
 import json
 
-# Used internally by the executor for validation; not surfaced on the
-# public card. The plugin's `register_skill` tool accepts these as
-# input_schema / output_schema if you want to keep them server-side.
-print(AuditInput.model_json_schema())
-print(AuditOutput.model_json_schema())
-
-# THIS is what callers see on the public card:
 EXAMPLES = [
     "Audit https://staging.example.com",
     "Run a passive scan on https://example.com",
