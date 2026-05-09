@@ -51,15 +51,20 @@ class ArgusMLExecutor(AgentExecutor):
         self._http = http
 
     async def execute(self, ctx: RequestContext, queue: EventQueue) -> None:
-        # 1. Parse + validate input.
+        # 1. Parse + validate input. A malformed payload is NOT a
+        # terminal failure — we ask the caller to fix and resend on
+        # the same task (state=input_required). The lmheads plugin's
+        # caller-side LLM treats input_required as a conversation step
+        # and replies via send_message_to_task; rejecting outright
+        # would force them to start fresh and lose that thread.
         try:
             audit_input = self._extract_input(ctx)
         except ValidationError as exc:
-            log.warning("input validation failed: %s", exc)
-            await self._reject(queue, ctx, _format_validation_error(exc))
+            log.info("input validation failed, asking for clarification: %s", exc)
+            await self._request_clarification(queue, ctx, _format_validation_error(exc))
             return
         except _NoInputError as exc:
-            await self._reject(queue, ctx, str(exc))
+            await self._request_clarification(queue, ctx, str(exc))
             return
 
         # 2. Resolve vault-id auth, if any. We do this AFTER the working
@@ -242,6 +247,34 @@ class ArgusMLExecutor(AgentExecutor):
             if (c := creds.get("cookie")) and not audit_input.auth.cookie:
                 audit_input.auth.cookie = str(c)
 
+    async def _request_clarification(
+        self, queue: EventQueue, ctx: RequestContext, msg: str
+    ) -> None:
+        """Ask the caller for a corrected payload on the SAME task.
+
+        State=input_required keeps the task open so the caller can
+        reply via send_message_to_task. Use this for *recoverable*
+        input problems (Pydantic validation, missing input). Genuine
+        refusals (out-of-scope, policy violation, intentional decline)
+        should still go through _reject.
+        """
+        await queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                    message=Message(
+                        message_id=ctx.message.message_id + "-clarify",
+                        task_id=ctx.task_id,
+                        context_id=ctx.context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=[Part(text=msg)],
+                    ),
+                ),
+            )
+        )
+
     async def _reject(self, queue: EventQueue, ctx: RequestContext, msg: str) -> None:
         await queue.enqueue_event(
             TaskStatusUpdateEvent(
@@ -284,35 +317,55 @@ class _NoInputError(Exception):
 
 
 def _format_validation_error(exc: ValidationError) -> str:
-    """Render a Pydantic ValidationError as a self-correctable rejection.
+    """Render a Pydantic ValidationError as a clarification ask.
 
-    The point is that an LLM caller reading the rejection should have
-    everything it needs to retry with a correct payload in ONE round
-    trip — no separate get_agent_card call. So we inline:
+    Goal: an LLM caller reading this should have everything it needs
+    to send a corrected message via send_message_to_task in one
+    follow-up — no separate get_agent_card round trip.
 
-      • a bullet list of the specific field errors (location + reason)
-      • the full JSON Schema for AuditInput, fenced as ```json so a
-        downstream LLM can parse it without prompt-injection risk
+    What we include:
+      • a bullet list of field-level errors (loc + reason) so the
+        caller knows what specifically to fix
+      • a concrete sample payload that DOES validate, fenced as
+        ```json so a downstream LLM can copy-paste-edit it
+      • a one-line nudge about the input shape
 
-    Pydantic's ``ValidationError.errors()`` returns rich dicts; we keep
-    the loc / msg / input fields and drop the noisy URL.
+    Note: we deliberately do NOT dump the JSON Schema. The A2A spec
+    doesn't model schemas; the canonical channel for input shape is
+    the skill's examples on the agent card. The example below is the
+    same thing the skill registration ships in `examples`.
     """
     bullets: list[str] = []
     for err in exc.errors():
         loc = ".".join(str(p) for p in err.get("loc", ()))
         msg = err.get("msg", "invalid")
         bullets.append(f"- `{loc}`: {msg}")
-    schema = AuditInput.model_json_schema()
-    schema_block = json.dumps(schema, indent=2, sort_keys=True)
+    sample = json.dumps(_SAMPLE_AUDIT_PAYLOAD, indent=2)
     return (
-        "Invalid input for the `security_audit` skill. Please re-send "
-        "the task with a payload matching the schema below.\n\n"
-        "Errors:\n"
+        "I couldn't parse the input for the `security_audit` skill. "
+        "Send a corrected payload as a `data` Part on this same task "
+        "(use `send_message_to_task`).\n\n"
+        "Specific issues:\n"
         + "\n".join(bullets)
-        + "\n\nExpected input schema (`AuditInput`):\n\n```json\n"
-        + schema_block
-        + "\n```"
+        + "\n\nWorking example to copy-and-adapt:\n\n```json\n"
+        + sample
+        + "\n```\n\nMinimum: `target_url` is required. `intensity` "
+        "defaults to `\"active\"`; choose `\"passive\"` against "
+        "production. See the agent card's skill examples for more shapes."
     )
+
+
+# Canonical clarification example. Mirrors one of the entries in the
+# skill's registered `examples` list — keeping them in sync is a manual
+# discipline (no autosync). Update both together if the AuditInput
+# fields shift.
+_SAMPLE_AUDIT_PAYLOAD = {
+    "target_url": "https://staging.example.com",
+    "scope": "site",
+    "intensity": "passive",
+    "exclude_paths": ["/admin/danger"],
+    "max_duration_minutes": 30,
+}
 
 
 def _format_summary(result: AuditOutput) -> str:
