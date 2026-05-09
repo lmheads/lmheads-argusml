@@ -65,6 +65,45 @@ def _short(s: str | None, n: int = 8) -> str:
     return s[:n]
 
 
+def _part_kind(p) -> str:
+    """Return the proto oneof case name on a Part (text/data/raw/url)
+    or '?' when none is set / the part isn't a proto.
+
+    Detection has to use the proto oneof API rather than attribute
+    truthiness — protobuf message fields always evaluate truthy in
+    Python even when the oneof case isn't the active one. So
+    `bool(p.data)` is True for a text-only Part, which makes the
+    naive `if p.data:` check report every part as a data part and
+    silently break extract_input on the first iteration. Use
+    WhichOneof when the SDK exposes it; fall back to HasField; and
+    only as a last resort look at attribute presence (covers SDK
+    builds that wrap parts in Pydantic models without proto plumbing).
+    """
+    which = getattr(p, "WhichOneof", None)
+    if callable(which):
+        try:
+            kind = which("content")
+            if kind:
+                return kind
+        except (TypeError, ValueError):
+            pass
+    has = getattr(p, "HasField", None)
+    if callable(has):
+        for k in ("data", "text", "raw", "url"):
+            try:
+                if has(k):
+                    return k
+            except (TypeError, ValueError):
+                pass
+    # Pydantic-style fallback. Tested last because "data" is always
+    # truthy on a proto Part, but on a Pydantic-shaped Part the field
+    # is actually None when unset.
+    for k in ("data", "text", "raw", "url"):
+        if getattr(p, k, None):
+            return k
+    return "?"
+
+
 def _summarize_parts(parts) -> str:
     """One-liner describing the part-kinds on an inbound message.
     Used at the top of execute() so a debugger looking at "what did
@@ -72,17 +111,29 @@ def _summarize_parts(parts) -> str:
     log. e.g. 'data,text' or 'text(2)'."""
     if not parts:
         return "<empty>"
-    kinds: list[str] = []
-    for p in parts:
-        if getattr(p, "data", None):
-            kinds.append("data")
-        elif getattr(p, "text", None):
-            kinds.append("text")
-        elif getattr(p, "file", None):
-            kinds.append("file")
-        else:
-            kinds.append("?")
-    return ",".join(kinds)
+    return ",".join(_part_kind(p) for p in parts)
+
+
+def _dump_message(message) -> str:
+    """JSON-stringify the entire inbound a2a Message so the trail
+    captures exactly what landed at the executor — every part kind,
+    every field, metadata, message id, role.
+
+    Critical when debugging shape mismatches: the summary log line
+    only reports the part *kinds* it detected; the dump shows the
+    actual content so an operator can see the difference between
+    "caller sent JSON in a text part" vs "caller sent string in a
+    data part" vs "caller sent the right shape but we mis-detected
+    it" without re-instrumenting the executor.
+
+    Falls back to repr() if the message isn't a proto (e.g. mock
+    objects in tests) so the log line never raises.
+    """
+    try:
+        from google.protobuf.json_format import MessageToDict
+        return json.dumps(MessageToDict(message), separators=(",", ":"))
+    except Exception:  # noqa: BLE001 — last-ditch logging path
+        return repr(message)
 
 
 def _caller_from(ctx: RequestContext) -> str:
@@ -129,6 +180,11 @@ class ArgusMLExecutor(AgentExecutor):
             _caller_from(ctx),
             f" parent={_short(parent)}" if parent else "",
         )
+        # Full dump of the inbound message at INFO. Long, but
+        # essential when debugging shape mismatches — without it
+        # there's no way to tell what the caller actually sent
+        # versus what we thought we received.
+        log.info("task=%s inbound payload: %s", task, _dump_message(ctx.message))
 
         # 1. Parse + validate input. A malformed payload is NOT a
         # terminal failure — we ask the caller to fix and resend on
@@ -258,33 +314,56 @@ class ArgusMLExecutor(AgentExecutor):
         a2a-sdk v1's Part is a flat protobuf with text / data / raw /
         url fields directly on it rather than discriminated wrapper
         types — see google.protobuf.struct_pb2.Value for the `data`
-        field's shape. We accept either:
+        field's shape. We accept:
 
-          • a Part with `data` set → parse as a JSON-shaped dict
-          • a Part with `text` set → either a JSON object literal
-            (caller serialized the structured input for transport)
-            or a plain http(s) URL (sugar for "scan with defaults")
+          • a Part whose oneof case is `data` → parse as JSON-shaped
+            (dict if the caller sent an object, else the raw value)
+          • a Part whose oneof case is `text` → either a JSON object
+            literal (caller serialized the structured input for
+            transport) or a plain http(s) URL (sugar for "scan with
+            defaults")
 
         Anything else is rejected as missing input.
+
+        Kind detection uses _part_kind() (proto WhichOneof) rather
+        than attribute truthiness — protobuf message fields like
+        Part.data evaluate truthy in Python regardless of whether the
+        oneof case is active, which used to silently mis-route every
+        part as a data-part and break extraction.
         """
         task = _short(ctx.task_id)
-        data: dict | None = None
+        data: object | None = None
         mode = "?"
         text_blocks: list[str] = []
         for part in ctx.message.parts:
-            # `part.data` is a proto Value; convert to a Python dict
-            # via the json_format round-trip when present. Empty / no
-            # value compares falsy so the `if` skips "data field on
-            # the message but unset" cases.
-            part_data = getattr(part, "data", None)
-            if part_data:
+            kind = _part_kind(part)
+            if kind == "data":
                 from google.protobuf.json_format import MessageToDict
-                data = MessageToDict(part_data)
+                # Value's MessageToDict unwraps the oneof: a Value with
+                # struct_value set returns the inner dict; with
+                # string_value it returns the bare string; etc.
+                decoded = MessageToDict(part.data)
+                # The lmheads-python SDK wraps non-dict primitive data
+                # into {"_": <value>} so it can ride the Struct path.
+                # Unwrap that here so a "data part containing just a
+                # URL string" still reaches the URL-defaults branch.
+                if isinstance(decoded, dict) and list(decoded.keys()) == ["_"]:
+                    decoded = decoded["_"]
+                data = decoded
                 mode = "data-part"
                 break
-            text = getattr(part, "text", "") or ""
-            if text:
-                text_blocks.append(text)
+            if kind == "text":
+                text = getattr(part, "text", "") or ""
+                if text:
+                    text_blocks.append(text)
+
+        # If the data-part case decoded to a bare URL string (e.g. the
+        # SDK-wrapped `{"_": "https://x"}` we just unwrapped), promote
+        # it to a defaults-scan dict so the validator sees the right
+        # shape.
+        if isinstance(data, str) and data.startswith(("http://", "https://")):
+            data = {"target_url": data}
+            mode = "data-part-url"
 
         if data is None:
             blob = " ".join(text_blocks).strip()
@@ -302,11 +381,12 @@ class ArgusMLExecutor(AgentExecutor):
                 data = {"target_url": blob}
                 mode = "text-url"
 
-        if data is None:
+        if data is None or not isinstance(data, dict):
             log.info(
                 "task=%s extract_input: no usable input "
-                "(text-blocks=%d data-parts=0)",
+                "(text-blocks=%d, data-decoded=%s)",
                 task, len(text_blocks),
+                type(data).__name__ if data is not None else "None",
             )
             raise _NoInputError(
                 "No structured input. Send either: a Part.data with the "
@@ -317,7 +397,7 @@ class ArgusMLExecutor(AgentExecutor):
 
         log.debug(
             "task=%s extract_input mode=%s keys=%s",
-            task, mode, list(data.keys()) if isinstance(data, dict) else "?",
+            task, mode, list(data.keys()),
         )
         return AuditInput.model_validate(data)
 
